@@ -3,6 +3,7 @@
     "target": "ESNext",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
+    "resolveJsonModule": true,
     "moduleDetection": "legacy",
     "lib": ["ES2024", "DOM"],
     "strict": true,

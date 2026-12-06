@@ -4,15 +4,12 @@ import { join } from 'node:path';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { SUPPORTED_DSH, familyOf, listRequests, readJSON, stateDir } from './core.js';
 import { DeletionRefused, type DeletionRuntime } from './runtime.js';
-import type { HostConnectionFetch } from '@deepseek-ai/dsh-client-connection';
-import { registerCatalogs } from './locale/catalogs.js';
 import { describeFailure, LocalizedError } from './locale/errors.js';
 import type { LocalizedMessage } from './locale/shared.js';
 
 export interface HostContext {
   effect(register: () => () => void, label: string): unknown;
   connection: {
-    fetch: HostConnectionFetch;
     admit(request: IncomingMessage): { rejection: number } | { peer: { principal: { kind: string } } };
   };
   webServer: Pick<WebServer, 'register'>;
@@ -37,7 +34,6 @@ async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
 }
 export function registerRoutes(ctx: HostContext, runtime: DeletionRuntime): void {
   const home = runtime.home;
-  registerCatalogs(ctx.connection.fetch, 'session-deletion');
   const previews = new Map<string, { token: string; expires: number; family: Map<string, number> }>();
   ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/session-deletion/api', async handler(req, res) {
     try {

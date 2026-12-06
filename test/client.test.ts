@@ -1,26 +1,35 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile, readdir } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
+import { Context, type Plugin } from '@deepseek-ai/cordis';
+import en from '../locale/en.json' with { type: 'json' };
+import zh from '../locale/zh.json' with { type: 'json' };
 
 import type { DeletionClientContext, DeletionPreview, DeletionReceipt, PendingDeletion } from '../src/client.js';
 import type { LocalizedProps } from '../src/locale/shared.js';
 
-type ClientFixture = Partial<Omit<DeletionClientContext, 'slots'>> & { slots: Partial<DeletionClientContext['slots']> };
+type ClientFixture = Partial<Omit<DeletionClientContext, 'slots' | 'locale' | 'plugin'>> & {
+  plugin?(apply: (ctx: ClientFixture) => Promise<void>): PromiseLike<unknown> & { dispose(): Promise<void> };
+  locale: DeletionClientContext['locale'];
+  slots: Partial<DeletionClientContext['slots']>;
+};
 interface ClientPlugin { apply(ctx: ClientFixture): void }
-function applyClient(plugin: ClientPlugin, ctx: ClientFixture, dispose = async () => {}) {
+async function applyClient(plugin: ClientPlugin, ctx: ClientFixture, dispose = async () => {}) {
   const mounted = Promise.withResolvers<void>();
-  plugin.apply({ ...ctx, plugin(apply) {
-    const child = apply(ctx as DeletionClientContext);
+  let initialMenu: string | undefined;
+  const result = plugin.apply({ ...ctx, plugin(apply) {
+    const child = apply(ctx);
+    initialMenu = ctx.locale.bind('session-deletion')('delete.menu');
     void child.then(mounted.resolve, mounted.reject);
     return Object.assign(child, { dispose });
   } });
-  return mounted.promise;
+  assert.equal(result, undefined, 'outer apply must return before the gateway opens');
+  await mounted.promise;
+  assert.equal(initialMenu, zh.messages['delete.menu'], 'the live child registers before its first await');
 }
-interface ClientModule { factory(require: (name: string) => unknown): ClientPlugin }
+interface ClientModule<T = ClientPlugin> { factory(require: (name: string) => unknown): T }
 type MenuContribution = Parameters<DeletionClientContext['contextMenus']['register']>[0];
 type MockNode = MockElement | string | number | boolean | null | undefined | MockNode[];
 interface MockElement {
@@ -43,10 +52,14 @@ interface ReceiptControl {
   failNextReceipt(): void;
 }
 
-const dictionaries = Object.fromEntries(await Promise.all(['zh', 'en'].map(async locale => {
-  const data = JSON.parse(await readFile(new URL(`../locale/${locale}.json`, import.meta.url), 'utf8')) as { messages?: Record<string, string> };
-  return [locale, data.messages ?? {}];
-}))) as Record<string, Record<string, string>>;
+type LocaleModule = typeof import('@deepseek-ai/dsh-client-locale/client');
+let LocaleRuntime!: LocaleModule['LocaleRuntime'];
+vm.runInNewContext(await readFile(new URL(import.meta.resolve('@deepseek-ai/dsh-client-locale/client')), 'utf8'), {
+  navigator: { languages: ['zh'] },
+  window: { __ModuleLoader__: { load(entry: ClientModule<LocaleModule>) {
+    ({ LocaleRuntime } = entry.factory(() => ({})));
+  } } },
+});
 
 void test('the English catalog contains exactly the messages used by the plugin', async () => {
   const root = new URL('../src/', import.meta.url);
@@ -59,55 +72,44 @@ void test('the English catalog contains exactly the messages used by the plugin'
       : /['"]((?:error|activity)\.\w+)['"]/g;
     for (const [, key] of source.matchAll(pattern)) keys.add(key);
   }
-  assert.deepEqual(new Set(Object.keys(dictionaries.en)), keys);
+  assert.deepEqual(new Set(Object.keys(en.messages)), keys);
 });
 
-function localeFixture() {
-  const registered = new Map<string, Record<string, string>>();
-  const listeners = new Set<() => void>();
-  let snapshot = { active: 'zh', revision: 0 };
-  return {
-    register(_namespace: string, dictionaries: Record<string, Record<string, string>>) {
-      for (const [locale, entries] of Object.entries(dictionaries)) registered.set(locale, entries);
-      return () => registered.clear();
-    },
-    bind(namespace: string) { assert.equal(namespace, 'session-deletion'); return (key: string, params?: Record<string, unknown>) =>
-      (registered.get(snapshot.active)?.[key] ?? registered.get('en')?.[key] ?? key)
-        .replace(/\{(\w+)\}/g, (match, name: string) => String(params?.[name] ?? match)); },
-    getSnapshot: () => snapshot,
-    subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
-    setLocale(active: string) { snapshot = { active, revision: snapshot.revision + 1 }; for (const listener of listeners) listener(); },
-  };
-}
-
-for (const held of ['status', 'locales', 'receipt', 'selection hash']) void test(`Cordis unload during initial ${held} releases the client without navigation`, { timeout: 2000 }, async () => {
-  const require = createRequire(import.meta.resolve('@deepseek-ai/dsh-client-connection'));
-  const { Context } = await import(pathToFileURL(require.resolve('@deepseek-ai/cordis')).href);
+const selectedId = 'selected-session';
+async function mountCordisClient(t: TestContext, globals: object) {
   const root = new Context();
-  let menus = 0, navigations = 0, timerCleared = false;
-  root.provide('contextMenus', { register() { menus++; return () => { menus--; }; } });
-  root.provide('locale', localeFixture());
+  t.after(() => root.fiber.dispose());
+  const locale = new LocaleRuntime(root);
+  const state = { menus: 0, navigations: 0 };
+  root.provide('locale', locale);
+  root.provide('contextMenus', { register() { state.menus++; return () => { state.menus--; }; } });
   root.provide('slots', { inject() {} });
-  const id = 'selected-session';
-  root.provide('sessions', { list: { getSnapshot: () => ({ byId: { [id]: { id, retainedBy: { mainView: 1 } } } }), subscribe: () => () => {} } });
-  root.provide('uiWorkspace', { startSession() { navigations++; } });
-
-  const requested = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>();
-  let pending: AbortSignal | null | undefined;
-  let plugin!: ClientPlugin;
+  root.provide('sessions', { list: { getSnapshot: () => ({ byId: { [selectedId]: { id: selectedId, retainedBy: { mainView: 1 } } } }), subscribe: () => () => {} } });
+  root.provide('uiWorkspace', { startSession() { state.navigations++; } });
+  let plugin!: Plugin;
   vm.runInNewContext(await readFile(new URL('../lib/client.js', import.meta.url), 'utf8'), {
     AbortController, TextEncoder, localStorage: {}, sessionStorage: {},
+    window: {
+      __ModuleLoader__: { load(definition: ClientModule<Plugin>) { plugin = definition.factory(() => ({ createElement })); } },
+      addEventListener() {}, removeEventListener() {},
+    },
+    document: { body: {}, head: { append() {} }, querySelectorAll: () => [], createElement: () => ({ remove() {} }) },
+    MutationObserver: class { observe() {} disconnect() {} },
+    ...globals,
+  });
+  return { scope: root.plugin(plugin), locale, state };
+}
+
+for (const held of ['status', 'receipt', 'selection hash']) void test(`Cordis unload during initial ${held} releases the client without navigation`, { timeout: 2000 }, async t => {
+  let timerCleared = false;
+  const requested = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>();
+  let pending: AbortSignal | null | undefined;
+  const { scope, locale, state } = await mountCordisClient(t, {
     crypto: { subtle: { async digest(_: string, bytes: Uint8Array) {
       requested.resolve();
       await reply.promise;
       return createHash('sha256').update(bytes).digest();
     } } },
-    window: {
-      __ModuleLoader__: { load(definition: ClientModule) { plugin = definition.factory(() => ({ createElement })); } },
-      addEventListener() {}, removeEventListener() {},
-    },
-    document: { body: {}, head: { append() {} }, querySelectorAll: () => [], createElement: () => ({ remove() {} }) },
-    MutationObserver: class { observe() {} disconnect() {} },
     setInterval() { return 1; }, clearInterval() { timerCleared = true; },
     async fetch(url: string, options: RequestInit) {
       pending = options.signal;
@@ -116,14 +118,15 @@ for (const held of ['status', 'locales', 'receipt', 'selection hash']) void test
         requested.resolve();
         await reply.promise;
       }
-      if (url.endsWith('/receipt')) return Response.json({ revision: '', deletedIdHashes: [createHash('sha256').update(id).digest('hex')] });
-      return Response.json(url.endsWith('/locales') ? { ok: true, dictionaries }
-        : { ok: true, pending: [], locked: [], archived: [], receipt: { revision: '', count: 1 } });
+      if (url.endsWith('/receipt')) return Response.json({ revision: '', deletedIdHashes: [createHash('sha256').update(selectedId).digest('hex')] });
+      assert.ok(url.endsWith('/status'));
+      return Response.json({ ok: true, pending: [], locked: [], archived: [], receipt: { revision: '', count: 1 } });
     },
   });
-  const scope = root.plugin(plugin);
+  const translate = locale.bind('session-deletion');
   await requested.promise;
-  assert.equal(menus, held === 'receipt' || held === 'selection hash' ? 1 : 0);
+  assert.equal(state.menus, held === 'receipt' || held === 'selection hash' ? 1 : 0);
+  assert.equal(translate('delete.menu'), state.menus ? zh.messages['delete.menu'] : 'delete.menu');
   let unloaded = false;
   const disposal = scope.dispose().then(() => { unloaded = true; });
   try {
@@ -134,13 +137,40 @@ for (const held of ['status', 'locales', 'receipt', 'selection hash']) void test
       await new Promise(setImmediate);
     }
     assert.equal(unloaded, true);
-    assert.equal(navigations, 0);
+    assert.equal(state.navigations, 0);
     assert.equal(timerCleared, true);
-    assert.equal(menus, 0);
+    assert.equal(state.menus, 0);
+    assert.equal(translate('delete.menu'), 'delete.menu');
   } finally {
     reply.resolve();
     await disposal;
   }
+});
+
+void test('a status 404 releases the dictionaries and the next live child registers them again', async t => {
+  let online = true, poll!: () => void;
+  const requests: string[] = [];
+  const status = '/session-deletion/api/status', receipt = '/session-deletion/api/receipt';
+  const { locale, state } = await mountCordisClient(t, {
+    setInterval(callback: () => void) { poll = callback; return 1; }, clearInterval() {},
+    async fetch(url: string) {
+      requests.push(url);
+      if (!online) return new Response(null, { status: 404 });
+      if (url === receipt) return Response.json({ revision: '', deletedIdHashes: [] });
+      return Response.json({ ok: true, locked: [], archived: [], pending: [], receipt: { revision: '', count: 0 } });
+    },
+  });
+  const translate = locale.bind('session-deletion');
+  await new Promise(setImmediate);
+  assert.equal(translate('delete.menu'), zh.messages['delete.menu']);
+  online = false; poll(); await new Promise(setImmediate);
+  assert.equal(state.menus, 0);
+  assert.equal(translate('delete.menu'), 'delete.menu');
+  locale.setLocale('en');
+  online = true; poll(); await new Promise(setImmediate);
+  assert.equal(state.menus, 1);
+  assert.equal(translate('delete.menu'), en.messages['delete.menu']);
+  assert.deepEqual(requests, [status, receipt, status, status, receipt]);
 });
 
 // Run the shipped browser entry point. No helper is extracted or reimplemented:
@@ -180,7 +210,6 @@ async function refreshClient(localStorage: ReturnType<typeof browserStorage>, se
     MutationObserver: class { observe() {} disconnect() {} },
     setInterval(callback: () => void) { poll = callback; return 1; }, clearInterval() {},
     fetch: async (url: string) => {
-      if (url === 'api/session-deletion/locales') return { ok: true, json: async () => ({ ok: true, dictionaries }) };
       if (url.endsWith('/receipt')) {
         receiptRequests++;
         if (failReceipt) { failReceipt = false; return Response.json({ error: 'retry' }, { status: 503 }); }
@@ -192,7 +221,7 @@ async function refreshClient(localStorage: ReturnType<typeof browserStorage>, se
   };
   vm.runInNewContext(await readFile(new URL('../lib/client.js', import.meta.url), 'utf8'), sandbox);
   await applyClient(plugin,{
-    locale: localeFixture(), fiber: { uid: 1 },
+    locale: new LocaleRuntime(new Context()), fiber: { uid: 1 },
     slots: { inject() {} },
     contextMenus: { register() { return () => {}; } },
     sessions: { list: {
@@ -282,7 +311,7 @@ for (const held of ['draft hash', 'workspace order hash', 'selection hash', 'sta
   let plugin!: ClientPlugin, poll!: () => void, navigations = 0, mounted = false, disposed = false;
   const pause = async (stage: string) => { if (mounted && stage === held) { pending.resolve(); await resume.promise; } };
   let receipt: DeletionReceipt = { revision: 'initial', deletedIdHashes: [createHash('sha256').update('earlier deletion').digest('hex')] };
-  const locale = localeFixture();
+  const locale = new LocaleRuntime(new Context());
   const components: Record<string, (props: LocalizedProps) => MockNode> = {};
   const react = { createElement, useLayoutEffect() {}, useSyncExternalStore: <T>(_: unknown, read: () => T) => read() };
   vm.runInNewContext(await readFile(new URL('../lib/client.js', import.meta.url), 'utf8'), {
@@ -295,7 +324,6 @@ for (const held of ['draft hash', 'workspace order hash', 'selection hash', 'sta
     document: { body: {}, head: { append() {} }, querySelectorAll: () => [], createElement: () => ({}) },
     MutationObserver: class { observe() {} }, setInterval(callback: () => void) { poll = callback; }, clearInterval() {},
     async fetch(url: string, options: RequestInit) {
-      if (url.endsWith('/locales')) return Response.json({ ok: true, dictionaries });
       if (url.endsWith('/clear-records')) {
         assert.equal(JSON.parse(options.body as string).revision, receipt.revision);
         const cleared = receipt.deletedIdHashes.length;
@@ -346,7 +374,7 @@ for (const held of ['draft hash', 'workspace order hash', 'selection hash', 'sta
   assert.equal(navigations, 0);
 });
 
-void test('deletion copy and API errors follow locale changes, use English for missing translations and allow running sessions', async () => {
+void test('deletion copy and API errors follow locale changes, use English for missing translations and allow running sessions', async t => {
   const id = 'session-copy-test';
   const rows = { [id]: { id, running: false, retainedBy: { mainView: 1 } } };
   const components = new Map<string, () => MockNode>();
@@ -360,10 +388,20 @@ void test('deletion copy and API errors follow locale changes, use English for m
   let issuedToken = '', nextToken = 0, lateDelete!: () => boolean;
   let pending: PendingDeletion[] = [];
   const closeButton = { disabled: false };
-  const locale = localeFixture();
-  const zh = { ...dictionaries.zh };
-  delete zh['delete.confirm'];
-  const translated = { zh, fr: { 'session.unnamed': 'Sans titre' }, en: { ...dictionaries.en, 'delete.checking': '[en] checking', 'delete.menu': '[en] delete', 'error.runtimeUnavailable': '[en] runtime unavailable' } };
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  const locale = new LocaleRuntime(root);
+  root.effect(() => locale.addLanguage({ id: 'fr', label: 'Français', fallback: 'en' }));
+  root.effect(() => locale.register('session-deletion', 'fr', { 'session.unnamed': 'Sans titre' }));
+  const register = locale.register.bind(locale);
+  t.mock.method(locale, 'register', (namespace: 'session-deletion', shipped: { en: typeof en.messages; zh: typeof zh.messages }) => {
+    assert.equal(namespace, 'session-deletion');
+    assert.deepEqual(structuredClone(shipped), { en: en.messages, zh: zh.messages });
+    const chinese = { ...shipped.zh };
+    Reflect.deleteProperty(chinese, 'delete.confirm');
+    return register(namespace, { zh: chinese, en: { ...shipped.en,
+      'delete.checking': '[en] checking', 'delete.menu': '[en] delete', 'error.runtimeUnavailable': '[en] runtime unavailable' } });
+  });
   const preview = new Promise<DeletionPreview>(resolve => { resolvePreview = resolve; });
   const ui = { Modal: 'NativeModal', MenuItemButton: 'NativeMenu', Button: 'NativeButton', IconTrashOutlineRegular: 'NativeIcon' };
   const react = {
@@ -379,7 +417,6 @@ void test('deletion copy and API errors follow locale changes, use English for m
     document: { body: {}, head: { append() {} }, querySelector: () => closeButton, querySelectorAll: () => [], createElement: () => ({ remove() {} }) },
     MutationObserver: class { observe() {} disconnect() {} }, setInterval(callback: () => void) { poll = callback; return 1; }, clearInterval() {},
     fetch: async (url: string, options?: { body?: string }) => {
-      if (url === 'api/session-deletion/locales') return { ok: true, json: async () => ({ ok: true, dictionaries: translated }) };
       if (url.endsWith('/preview') && previewThrown) throw 0;
       if (url.endsWith('/preview')) {
         if (missingPreview) return Response.json({ error: 'Session missing', messages: [{ key: 'error.sessionMissing' }] }, { status: 404 });
@@ -423,10 +460,11 @@ void test('deletion copy and API errors follow locale changes, use English for m
   });
   try {
     await new Promise(setImmediate);
-    menu.resolve({ sessionId: id, displayTitle: 'Test' })[0].run();
+    menu.resolve({ sessionId: id, displayTitle: '' })[0].run();
     const render = () => { const component = components.get('session-deletion.dialog'); assert(component); return nodes(component()); };
     assert.ok(render().includes('正在检查会话状态…'));
     locale.setLocale('fr');
+    assert.ok(render().includes('Sans titre'));
     assert.ok(render().includes('[en] checking'));
     assert.equal(menu.resolve({ sessionId: id, displayTitle: 'Test' })[0].label, '[en] delete');
     assert.ok(menu.observe().includes(locale));
@@ -436,11 +474,11 @@ void test('deletion copy and API errors follow locale changes, use English for m
     locale.setLocale('zh');
     const current = render();
     assert.equal(current.includes('会话正在运行，暂时无法删除'), false);
-    const confirm = current.find((node): node is MockElement => isElement(node) && node.type === ui.Button && nodes(node.props.children).includes(dictionaries.en['delete.confirm']));
+    const confirm = current.find((node): node is MockElement => isElement(node) && node.type === ui.Button && nodes(node.props.children).includes(en.messages['delete.confirm']));
     assert(confirm);
     assert.equal(confirm.props.disabled, false);
     assert.equal(menu.resolve({ sessionId: id, displayTitle: 'Test' })[0].disabled, false);
-    assert.equal(element(current.find(node => isElement(node) && node.type === ui.Modal)).props.title, dictionaries.zh['delete.title']);
+    assert.equal(element(current.find(node => isElement(node) && node.type === ui.Modal)).props.title, zh.messages['delete.title']);
     locale.setLocale('en');
     rows[id].running = false; previewFailed = true;
     menu.resolve({ sessionId: id, displayTitle: 'Test' })[0].run();
@@ -528,7 +566,7 @@ void test('deletion copy and API errors follow locale changes, use English for m
 void test('GC menu shows a native spinner, formats binary units and reports failed or invalid size previews', async () => {
   let plugin!: ClientPlugin, menu!: (props: LocalizedProps & { onDismiss(): void }) => MockNode, mount!: () => () => void;
   let bytes: number | null | undefined, response: unknown, fail: boolean | 'network' = false, requests = 0;
-  const locale = localeFixture();
+  const locale = new LocaleRuntime(new Context());
   const ui = { MenuItemButton: 'NativeMenu', StateDot: 'NativeSpinner' };
   const react = {
     Fragment: Symbol('Fragment'),
@@ -541,7 +579,6 @@ void test('GC menu shows a native spinner, formats binary units and reports fail
     AbortController,
     window: { __ModuleLoader__: { load(definition: ClientModule) { plugin = definition.factory(name => name === 'react' ? react : ui); } } },
     fetch: async (url: string) => {
-      if (url === 'api/session-deletion/locales') return { ok: true, json: async () => ({ ok: true, dictionaries }) };
       if (url.endsWith('/status')) return Response.json({ ok: true, pending: [], locked: [], archived: [], receipt: { revision: '', count: 0 } });
       if (url.endsWith('/receipt')) return Response.json({ revision: '', deletedIdHashes: [] });
       assert.equal(url, '/session-deletion/api/gc-size'); requests++;

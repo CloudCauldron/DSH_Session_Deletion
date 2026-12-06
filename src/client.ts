@@ -1,16 +1,24 @@
-import { ApiError, asFailure, readFailure, registerClientLocale, renderFailure, type LocaleClientContext } from './locale/client.js';
+import type { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client';
+import type {} from '@deepseek-ai/dsh-client-ui-slots';
+import en from '../locale/en.json' with { type: 'json' };
+import zh from '../locale/zh.json' with { type: 'json' };
+import { ApiError, asFailure, readFailure, renderFailure } from './locale/client.js';
 import type { Failure, LocalizedMessage, LocalizedProps } from './locale/shared.js';
+
+declare module '@deepseek-ai/dsh-client-ui-slots' {
+  interface LocaleNamespaceMap {
+    'session-deletion': keyof typeof en.messages | keyof typeof zh.messages;
+  }
+}
 
 type ReactAPI = typeof import('react');
 type ElementNode = import('react').ReactNode;
 type ClientScope = PromiseLike<unknown> & { dispose(): Promise<void> };
-export interface DeletionClientContext extends LocaleClientContext {
+export interface DeletionClientContext {
+  fiber: { uid: number | null };
+  effect(register: () => () => void, label: string): unknown;
   plugin(apply: (ctx: DeletionClientContext) => Promise<void>): ClientScope;
-  locale: LocaleClientContext['locale'] & {
-    bind(namespace: string): LocalizedProps['t'];
-    getSnapshot(): { active: string; revision: number };
-    subscribe(listener: () => void): () => void;
-  };
+  locale: Pick<LocaleRuntime, 'register' | 'bind' | 'getSnapshot' | 'subscribe'>;
   slots: { inject(name: string, callback: () => unknown): unknown; register(options: { name: string; id: string; key?: string; order?: number; locale: string; inject?: () => object }, component: unknown): unknown };
   contextMenus: { register(options: {
     id: string; target: 'session'; order: number;
@@ -86,8 +94,8 @@ window.__ModuleLoader__.load({ id: 'dsh-session-deletion', factory: require => (
 
 async function mountClient(ctx: DeletionClientContext, require: (name: string) => unknown, poll: () => Promise<void>, initial: DeletionStatus, signal: AbortSignal): Promise<Refresh | undefined> {
   const namespace = 'session-deletion';
-  await registerClientLocale(ctx, namespace, signal);
   if (signal.aborted || ctx.fiber.uid === null) return;
+  ctx.effect(() => ctx.locale.register(namespace, { en: en.messages, zh: zh.messages }), 'locale dictionaries');
   const React = require('react') as ReactAPI;
   const h = React.createElement;
   function errorContent(error: Failure, t: LocalizedProps['t']): ElementNode {

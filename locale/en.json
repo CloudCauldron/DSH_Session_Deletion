@@ -58,9 +58,6 @@
 
     "error.separator": "; ",
     "error.unknown": "Unknown error.",
-    "error.invalidLocaleDictionaries": "Invalid locale catalogs.",
-    "error.invalidLocaleDictionary": "Invalid locale catalog.",
-    "error.localeHttp": "Locale catalogs: HTTP {status}",
     "error.httpStatus": "HTTP {status}",
 
     "error.expectedJsonObject": "Expected a JSON object",

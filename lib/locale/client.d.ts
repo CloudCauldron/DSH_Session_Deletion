@@ -1,17 +1,7 @@
-import { type Dictionaries, type Failure, type LocalizedMessage, type LocalizedProps } from './shared.ts';
-export interface LocaleClientContext {
-    fiber: {
-        uid: number | null;
-    };
-    effect(register: () => () => void, label: string): unknown;
-    locale: {
-        register(namespace: string, dictionaries: Dictionaries): () => void;
-    };
-}
-export declare function registerClientLocale(ctx: LocaleClientContext, namespace: string, signal: AbortSignal): Promise<void>;
+import { type Failure, type LocalizedMessage, type LocalizedProps } from './shared.js';
 export declare class ApiError extends Error {
-    readonly status: number;
     readonly failure: Failure;
+    readonly status: number;
     constructor(failure: Failure, status: number);
 }
 export declare function asFailure(error: unknown): Failure;

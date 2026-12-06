@@ -1,18 +1,21 @@
-import { type LocaleClientContext } from './locale/client.js';
-import type { LocalizedProps } from './locale/shared.js';
+import type { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client';
+import en from '../locale/en.json';
+import zh from '../locale/zh.json';
+declare module '@deepseek-ai/dsh-client-ui-slots' {
+    interface LocaleNamespaceMap {
+        'session-deletion': keyof typeof en.messages | keyof typeof zh.messages;
+    }
+}
 type ClientScope = PromiseLike<unknown> & {
     dispose(): Promise<void>;
 };
-export interface DeletionClientContext extends LocaleClientContext {
-    plugin(apply: (ctx: DeletionClientContext) => Promise<void>): ClientScope;
-    locale: LocaleClientContext['locale'] & {
-        bind(namespace: string): LocalizedProps['t'];
-        getSnapshot(): {
-            active: string;
-            revision: number;
-        };
-        subscribe(listener: () => void): () => void;
+export interface DeletionClientContext {
+    fiber: {
+        uid: number | null;
     };
+    effect(register: () => () => void, label: string): unknown;
+    plugin(apply: (ctx: DeletionClientContext) => Promise<void>): ClientScope;
+    locale: Pick<LocaleRuntime, 'register' | 'bind' | 'getSnapshot' | 'subscribe'>;
     slots: {
         inject(name: string, callback: () => unknown): unknown;
         register(options: {

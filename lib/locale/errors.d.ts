@@ -1,4 +1,4 @@
-import { type Failure, type LocalizedMessage } from './shared.ts';
+import { type Failure, type LocalizedMessage } from './shared.js';
 type Params = LocalizedMessage['params'];
 export declare function describeFailure(error: unknown): Failure;
 export declare class LocalizedError extends Error {
@@ -8,10 +8,5 @@ export declare class LocalizedError extends Error {
         failures?: readonly unknown[];
         fallback?: string;
     });
-}
-export declare class LocalizedAggregateError extends AggregateError {
-    readonly messages: LocalizedMessage[];
-    readonly diagnostic?: string;
-    constructor(errors: Iterable<unknown>, key?: string | LocalizedMessage[], params?: Params, options?: ErrorOptions);
 }
 export {};
